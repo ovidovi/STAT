@@ -546,6 +546,35 @@ html, body {
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ── Per-card loading / error state ── */
+.card-loading-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 40px 20px;
+}
+
+.card-error-msg {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.card-retry-btn {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-bright);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 16px;
+}
+
+.card-retry-btn:hover { border-color: var(--accent); color: var(--accent); }
+
 /* ================================================================
    CARD STAGE — horizontal scroll-snap track
    ================================================================ */

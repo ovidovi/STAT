@@ -204,12 +204,16 @@ const state = {
 };
 
 /*
-  Card shape:
+  Stack entry shape (a card, loaded or pending refresh from the API):
   {
     type:        'player' | 'team',
-    subtype:     'batter' | 'pitcher' | 'team',
     id:          number,
     name:        string,
+    loading:     boolean,          // true while a fresh fetch is in flight
+    loadError:   boolean,          // true if the last fetch failed
+
+    // Present once loaded (loading === false && !loadError):
+    subtype:     'batter' | 'pitcher' | 'team',
     meta:        string,
     headshotUrl: string | null,
     logoUrl:     string | null,
@@ -416,6 +420,73 @@ function buildCardElement(card) {
   return article;
 }
 
+/* ── Loading / error card placeholders ──────────────────────────── */
+function buildLoadingCardElement(name) {
+  const article = document.createElement('article');
+  article.className = 'card card-loading';
+
+  const header = document.createElement('header');
+  header.className = 'card-header';
+  const identity = document.createElement('div');
+  identity.className = 'card-identity';
+  const nameEl = document.createElement('div');
+  nameEl.className = 'card-name';
+  nameEl.textContent = name || 'Loading…';
+  identity.appendChild(nameEl);
+  header.appendChild(identity);
+  article.appendChild(header);
+
+  const body = document.createElement('div');
+  body.className = 'card-loading-body';
+  const spinner = document.createElement('div');
+  spinner.className = 'spinner';
+  body.appendChild(spinner);
+  article.appendChild(body);
+
+  return article;
+}
+
+function buildErrorCardElement(entry) {
+  const article = document.createElement('article');
+  article.className = 'card card-loading';
+
+  const header = document.createElement('header');
+  header.className = 'card-header';
+  const identity = document.createElement('div');
+  identity.className = 'card-identity';
+  const nameEl = document.createElement('div');
+  nameEl.className = 'card-name';
+  nameEl.textContent = entry.name || 'Unknown';
+  identity.appendChild(nameEl);
+  header.appendChild(identity);
+  article.appendChild(header);
+
+  const body = document.createElement('div');
+  body.className = 'card-loading-body';
+  const msg = document.createElement('div');
+  msg.className = 'card-error-msg';
+  msg.textContent = 'Could not refresh data.';
+  const retryBtn = document.createElement('button');
+  retryBtn.className = 'card-retry-btn';
+  retryBtn.textContent = 'Retry';
+  retryBtn.addEventListener('click', () => {
+    entry.loading = true;
+    entry.loadError = false;
+    refreshSlotForEntry(entry);
+    refreshEntry(entry);
+  });
+  body.append(msg, retryBtn);
+  article.appendChild(body);
+
+  return article;
+}
+
+function cardElementFor(entry) {
+  if (entry.loading)   return buildLoadingCardElement(entry.name);
+  if (entry.loadError) return buildErrorCardElement(entry);
+  return buildCardElement(entry);
+}
+
 /* ── Card track ─────────────────────────────────────────────────── */
 function slotWidth() {
   const peek = window.innerWidth <= 700 ? 20 : 72;
@@ -426,11 +497,11 @@ function slotWidth() {
 function renderCardTrack() {
   const w = slotWidth();
   dom.cardTrack.innerHTML = '';
-  state.stack.forEach(card => {
+  state.stack.forEach(entry => {
     const slot = document.createElement('div');
     slot.className = 'card-slot';
     slot.style.width = `${w}px`;
-    slot.appendChild(buildCardElement(card));
+    slot.appendChild(cardElementFor(entry));
     dom.cardTrack.appendChild(slot);
   });
   showState('card');
@@ -511,7 +582,7 @@ function renderStackList() {
       nameEl.textContent = card.name;
       const subEl = document.createElement('div');
       subEl.className = 'stack-item-sub';
-      subEl.textContent = card.meta;
+      subEl.textContent = card.meta || (card.loading ? 'Loading…' : (card.loadError ? 'Refresh failed' : ''));
       infoDiv.append(nameEl, subEl);
 
       const removeBtn = document.createElement('button');
@@ -552,7 +623,7 @@ function renderBackBtn() {
 /* ── localStorage ───────────────────────────────────────────────── */
 function persistStack() {
   try {
-    localStorage.setItem('stat_stack',   JSON.stringify(state.stack));
+    localStorage.setItem('stat_stack',   JSON.stringify(state.stack.map(identityOf)));
     localStorage.setItem('stat_current', String(state.current));
   } catch (e) { /* quota — silent */ }
 }
@@ -562,8 +633,8 @@ function loadNamedStacks() {
     const raw = localStorage.getItem('stat_named_stacks');
     if (!raw) return [];
     const all = JSON.parse(raw);
-    // Drop stacks with old card shape (no .cols field)
-    return all.filter(s => s.cards?.length && s.cards[0].cols);
+    // Drop stacks with unrecognized card shape (missing identity fields)
+    return all.filter(s => s.cards?.length && s.cards[0].type && s.cards[0].id);
   } catch (e) { return []; }
 }
 
@@ -637,13 +708,14 @@ function loadNamedStackAt(idx) {
   state.previousStack = state.stack.length
     ? { stack: [...state.stack], current: state.current }
     : null;
-  state.stack   = [...s.cards];
+  state.stack   = s.cards.map(c => ({ type: c.type, id: c.id, name: c.name || '', loading: true }));
   state.current = 0;
   renderCardTrack();
   renderStackList();
   renderNamedStacksList();
   renderBackBtn();
   closeMobileDropdown();
+  refreshStackEntries(state.stack);
 }
 
 function goBack() {
@@ -690,6 +762,39 @@ function confirmDeleteStack() {
 function closeDeleteDialog() {
   state.pendingDeleteIdx = -1;
   dom.deleteStackOverlay.classList.add('hidden');
+}
+
+/* ── Refresh entries from the API ───────────────────────────────── */
+function identityOf(card) {
+  return { type: card.type, id: card.id, name: card.name };
+}
+
+function refreshSlotForEntry(entry) {
+  const idx = state.stack.indexOf(entry);
+  if (idx === -1) return;
+  const slot = dom.cardTrack.querySelectorAll('.card-slot')[idx];
+  if (!slot) return;
+  slot.innerHTML = '';
+  slot.appendChild(cardElementFor(entry));
+}
+
+async function refreshEntry(entry) {
+  try {
+    const card = entry.type === 'player'
+      ? await buildPlayerCard(entry.id, entry.name)
+      : await buildTeamCard(entry.id, entry.name);
+    Object.assign(entry, card, { loading: false, loadError: false });
+  } catch (e) {
+    console.error(e);
+    entry.loading = false;
+    entry.loadError = true;
+  }
+  refreshSlotForEntry(entry);
+  renderStackList();
+}
+
+function refreshStackEntries(entries) {
+  entries.forEach(entry => refreshEntry(entry));
 }
 
 /* ── Stack management ───────────────────────────────────────────── */
@@ -798,7 +903,7 @@ function addCardToNamedStack(stackIdx) {
 
   cards.forEach(card => {
     const already = all[stackIdx].cards.some(c => c.id === card.id && c.type === card.type);
-    if (!already) all[stackIdx].cards.push(card);
+    if (!already) all[stackIdx].cards.push(identityOf(card));
   });
   try {
     localStorage.setItem('stat_named_stacks', JSON.stringify(all));
@@ -818,7 +923,7 @@ function confirmSave() {
 
   try {
     const all = loadNamedStacks();
-    all.push({ name, cards: [...cards], createdAt: Date.now() });
+    all.push({ name, cards: cards.map(identityOf), createdAt: Date.now() });
     localStorage.setItem('stat_named_stacks', JSON.stringify(all));
   } catch (e) {
     dom.dialogInput.value = '';
@@ -1203,19 +1308,17 @@ function loadStack() {
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || !parsed.length) return;
-    // Discard stacks with old card shape
-    if (!parsed[0].cols) {
-      localStorage.removeItem('stat_stack');
-      localStorage.removeItem('stat_current');
-      return;
-    }
-    state.stack   = parsed;
+    state.stack = parsed
+      .filter(c => c && c.type && c.id)
+      .map(c => ({ type: c.type, id: c.id, name: c.name || '', loading: true }));
+    if (!state.stack.length) return;
     state.current = Math.max(0, Math.min(
       parseInt(localStorage.getItem('stat_current') || '0', 10),
       state.stack.length - 1
     ));
     renderCardTrack();
     renderStackList();
+    refreshStackEntries(state.stack);
   } catch (e) {
     console.warn('Could not restore stack:', e);
   }
